@@ -3,17 +3,18 @@ set -euo pipefail
 
 # Override with env vars if needed.
 REGION="${REGION:-us-west-2}"
-INSTANCE_ID="${INSTANCE_ID:-i-0cff400cc4f896081}"
-SECRET_ID="${SECRET_ID:-taaops/lab/mysql}"
+INSTANCE_ID="${INSTANCE_ID:-}"
+SECRET_ID="${SECRET_ID:-}"
 RUN_REMOTE_CHECKS="${RUN_REMOTE_CHECKS:-false}"
 RUN_OPTIONAL_GUARDS="${RUN_OPTIONAL_GUARDS:-false}"
 RUN_INFO_CHECKS="${RUN_INFO_CHECKS:-false}"
+RUN_POST_APPLY_CHECKS="${RUN_POST_APPLY_CHECKS:-false}"
 INSTANCE_NAME_TAG="${INSTANCE_NAME_TAG:-taaops-armageddon-lab1-public-ec2}"
-DB_ID="${DB_ID:-taaops-rds}"
-VPC_ID="${VPC_ID:-vpc-0650bb80688d52180}"
-RDS_SG_NAME="${RDS_SG_NAME:-taaops-rds-sg}"
-RDS_SG_DB_ID="${RDS_SG_DB_ID:-taaops-rds}"
-SECRETS_WARNING_ID="${SECRETS_WARNING_ID:-taaops/lab/mysql}"
+DB_ID="${DB_ID:-}"
+VPC_ID="${VPC_ID:-}"
+RDS_SG_NAME="${RDS_SG_NAME:-}"
+RDS_SG_DB_ID="${RDS_SG_DB_ID:-}"
+SECRETS_WARNING_ID="${SECRETS_WARNING_ID:-}"
 WRITE_REPORT="${WRITE_REPORT:-true}"
 REPORT_DIR="${REPORT_DIR:-LAB1-DELIVERABLES}"
 REPORT_BASENAME="${REPORT_BASENAME:-sanity_check}"
@@ -21,9 +22,153 @@ REPORT_TS="${REPORT_TS:-$(date -u +%Y%m%d_%H%M%SZ)}"
 REPORT_LOG="${REPORT_LOG:-$REPORT_DIR/${REPORT_BASENAME}_${REPORT_TS}.log}"
 REPORT_FILE="${REPORT_FILE:-$REPORT_DIR/${REPORT_BASENAME}_${REPORT_TS}.md}"
 REPORT_JSON="${REPORT_JSON:-$REPORT_DIR/${REPORT_BASENAME}_${REPORT_TS}.jsonl}"
+TARGET_GROUP_ARN="${TARGET_GROUP_ARN:-}"
+ALB_DNS="${ALB_DNS:-}"
+ASG_NAME="${ASG_NAME:-ec2-taaops-asg}"
 
 pass() { echo "PASS: $*"; }
 fail() { echo "FAIL: $*"; exit 1; }
+warn() { echo "WARN: $*"; }
+info() { echo "INFO: $*"; }
+
+python_hint() {
+  if command -v python3 >/dev/null 2>&1; then
+    info "python3 = $(python3 --version 2>/dev/null)"
+  elif command -v py >/dev/null 2>&1; then
+    info "py -3 = $(py -3 --version 2>/dev/null)"
+  else
+    warn "python3 not found (py launcher also missing); JSON parsing may be limited"
+  fi
+}
+
+python_hint
+
+is_ec2_instance() {
+  local token iid
+  token="$(curl -s --connect-timeout 1 -X PUT "http://169.254.169.254/latest/api/token" \
+    -H "X-aws-ec2-metadata-token-ttl-seconds: 60" || true)"
+  [[ -z "$token" ]] && return 1
+  iid="$(curl -s --connect-timeout 1 -H "X-aws-ec2-metadata-token: $token" \
+    http://169.254.169.254/latest/meta-data/instance-id || true)"
+  [[ "$iid" == i-* ]]
+}
+
+auto_discover_secret() {
+  if command -v terraform >/dev/null 2>&1; then
+    local arn
+    arn="$(terraform output -raw secrets_manager_db_secret_arn 2>/dev/null || true)"
+    if [[ -z "$arn" || "$arn" == "None" ]]; then
+      arn="$(terraform output -raw db_secret_arn 2>/dev/null || true)"
+    fi
+    if [[ -n "$arn" && "$arn" != "None" ]]; then
+      echo "$arn"
+      return 0
+    fi
+    return 1
+  fi
+  return 1
+}
+
+auto_discover_db_id_from_tf() {
+  if command -v terraform >/dev/null 2>&1; then
+    local py_cmd="python3"
+    if ! command -v python3 >/dev/null 2>&1; then
+      py_cmd="py -3"
+    fi
+    terraform output -json db_cluster_id 2>/dev/null | $py_cmd - <<'PY' || true
+import json,sys
+try:
+    data=json.load(sys.stdin)
+    if isinstance(data, list) and data:
+        print(data[0])
+except Exception:
+    pass
+PY
+    return 0
+  fi
+  return 1
+}
+
+auto_discover_db_endpoint_from_tf() {
+  if command -v terraform >/dev/null 2>&1; then
+    terraform output -raw db_endpoint 2>/dev/null || true
+    return 0
+  fi
+  return 1
+}
+
+auto_discover_secret_arn_from_tf() {
+  if command -v terraform >/dev/null 2>&1; then
+    terraform output -raw secrets_manager_db_secret_arn 2>/dev/null || true
+    return 0
+  fi
+  return 1
+}
+
+auto_discover_vpc_id_from_tf() {
+  if command -v terraform >/dev/null 2>&1; then
+    terraform output -raw vpc_id 2>/dev/null || true
+    return 0
+  fi
+  return 1
+}
+
+auto_discover_rds_sg_name_from_tf() {
+  if command -v terraform >/dev/null 2>&1; then
+    terraform output -raw rds_security_group_name 2>/dev/null || true
+    return 0
+  fi
+  return 1
+}
+
+auto_discover_db_id() {
+  aws rds describe-db-instances \
+    --region "$REGION" \
+    --query "DBInstances[0].DBInstanceIdentifier" \
+    --output text 2>/dev/null
+}
+
+auto_discover_vpc_id_from_db() {
+  local db_id="$1"
+  aws rds describe-db-instances \
+    --db-instance-identifier "$db_id" \
+    --region "$REGION" \
+    --query "DBInstances[0].DBSubnetGroup.VpcId" \
+    --output text 2>/dev/null
+}
+
+auto_discover_rds_sg_name_from_db() {
+  local db_id="$1"
+  local sg_id
+  sg_id="$(aws rds describe-db-instances \
+    --db-instance-identifier "$db_id" \
+    --region "$REGION" \
+    --query "DBInstances[0].VpcSecurityGroups[0].VpcSecurityGroupId" \
+    --output text 2>/dev/null)"
+  if [[ -n "$sg_id" && "$sg_id" != "None" ]]; then
+    aws ec2 describe-security-groups \
+      --group-ids "$sg_id" \
+      --region "$REGION" \
+      --query "SecurityGroups[0].GroupName" \
+      --output text 2>/dev/null
+  fi
+}
+
+auto_discover_target_group_arn() {
+  if command -v terraform >/dev/null 2>&1; then
+    terraform output -raw alb_target_group_arn 2>/dev/null || true
+    return 0
+  fi
+  return 1
+}
+
+auto_discover_alb_dns() {
+  if command -v terraform >/dev/null 2>&1; then
+    terraform output -raw taaops-lb_dns_name 2>/dev/null || true
+    return 0
+  fi
+  return 1
+}
 
 report_written=false
 json_escape() {
@@ -46,6 +191,7 @@ write_report_summary() {
 - Info Checks: $RUN_INFO_CHECKS
 - Optional Guards: $RUN_OPTIONAL_GUARDS
 - Remote Checks: $RUN_REMOTE_CHECKS
+- Post-Apply Checks: $RUN_POST_APPLY_CHECKS
 EOF
   cat >> "$REPORT_JSON" <<EOF
 {"timestamp_utc":"$(json_escape "$ts")","status":"$(json_escape "$status")","region":"$(json_escape "$REGION")","instance_id":"$(json_escape "$INSTANCE_ID")","secret_id":"$(json_escape "$SECRET_ID")","db_id":"$(json_escape "$DB_ID")","vpc_id":"$(json_escape "$VPC_ID")","rds_sg_name":"$(json_escape "$RDS_SG_NAME")","info_checks":"$(json_escape "$RUN_INFO_CHECKS")","optional_guards":"$(json_escape "$RUN_OPTIONAL_GUARDS")","remote_checks":"$(json_escape "$RUN_REMOTE_CHECKS")"}
@@ -128,6 +274,20 @@ PY
   [[ -n "$raw" ]] && return 0 || return 1
 }
 
+# Resolve secret before checks
+if [[ -z "$SECRET_ID" || "$SECRET_ID" == "None" ]]; then
+  SECRET_ID="$(auto_discover_secret)"
+  [[ -n "$SECRET_ID" && "$SECRET_ID" != "None" ]] && echo "INFO: auto-discovered secret = $SECRET_ID"
+fi
+
+if [[ -z "$SECRET_ID" || "$SECRET_ID" == "None" ]]; then
+  fail "could not resolve SECRET_ID (run from terraform root or set SECRET_ID env var)"
+fi
+
+if [[ -z "$SECRETS_WARNING_ID" || "$SECRETS_WARNING_ID" == "None" ]]; then
+  SECRETS_WARNING_ID="$SECRET_ID"
+fi
+
 # 1) PASS/FAIL: Secret exists
 echo "CHECK: secret exists"
 aws secretsmanager describe-secret \
@@ -137,6 +297,58 @@ aws secretsmanager describe-secret \
   || fail "secret not found or no permission ($SECRET_ID)"
 
 # 2) PASS/FAIL: EC2 instance has an IAM instance profile attached
+if [[ -z "$INSTANCE_ID" ]]; then
+  INSTANCE_ID="$(aws autoscaling describe-auto-scaling-groups \
+    --auto-scaling-group-names "$ASG_NAME" \
+    --region "$REGION" \
+    --query "AutoScalingGroups[0].Instances[0].InstanceId" \
+    --output text 2>/dev/null)"
+  if [[ -z "$INSTANCE_ID" || "$INSTANCE_ID" == "None" ]]; then
+    fail "could not auto-discover instance ID from ASG ($ASG_NAME)"
+  fi
+  echo "INFO: auto-discovered instance ID = $INSTANCE_ID"
+fi
+
+if [[ -z "$DB_ID" || "$DB_ID" == "None" ]]; then
+  DB_ID="$(auto_discover_db_id_from_tf)"
+  [[ -z "$DB_ID" || "$DB_ID" == "None" ]] && DB_ID="$(auto_discover_db_id)"
+  [[ -n "$DB_ID" && "$DB_ID" != "None" ]] && echo "INFO: auto-discovered DB ID = $DB_ID"
+fi
+
+if [[ -z "$RDS_SG_DB_ID" || "$RDS_SG_DB_ID" == "None" ]]; then
+  RDS_SG_DB_ID="$DB_ID"
+fi
+
+if [[ -z "$VPC_ID" || "$VPC_ID" == "None" ]]; then
+  VPC_ID="$(auto_discover_vpc_id_from_tf)"
+  if [[ -z "$VPC_ID" || "$VPC_ID" == "None" ]]; then
+    if [[ -n "$DB_ID" && "$DB_ID" != "None" ]]; then
+      VPC_ID="$(auto_discover_vpc_id_from_db "$DB_ID")"
+    fi
+  fi
+  [[ -n "$VPC_ID" && "$VPC_ID" != "None" ]] && echo "INFO: auto-discovered VPC ID = $VPC_ID"
+fi
+
+if [[ -z "$RDS_SG_NAME" || "$RDS_SG_NAME" == "None" ]]; then
+  RDS_SG_NAME="$(auto_discover_rds_sg_name_from_tf)"
+  if [[ -z "$RDS_SG_NAME" || "$RDS_SG_NAME" == "None" ]]; then
+    if [[ -n "$RDS_SG_DB_ID" && "$RDS_SG_DB_ID" != "None" ]]; then
+      RDS_SG_NAME="$(auto_discover_rds_sg_name_from_db "$RDS_SG_DB_ID")"
+    fi
+  fi
+  [[ -n "$RDS_SG_NAME" && "$RDS_SG_NAME" != "None" ]] && echo "INFO: auto-discovered RDS SG name = $RDS_SG_NAME"
+fi
+
+
+if [[ -z "$TARGET_GROUP_ARN" || "$TARGET_GROUP_ARN" == "None" ]]; then
+  TARGET_GROUP_ARN="$(auto_discover_target_group_arn)"
+  [[ -n "$TARGET_GROUP_ARN" && "$TARGET_GROUP_ARN" != "None" ]] && echo "INFO: auto-discovered target group ARN = $TARGET_GROUP_ARN"
+fi
+
+if [[ -z "$ALB_DNS" || "$ALB_DNS" == "None" ]]; then
+  ALB_DNS="$(auto_discover_alb_dns)"
+  [[ -n "$ALB_DNS" && "$ALB_DNS" != "None" ]] && echo "INFO: auto-discovered ALB DNS = $ALB_DNS"
+fi
 echo "CHECK: instance has IAM instance profile"
 if ! profile_arn="$(aws ec2 describe-instances \
   --instance-ids "$INSTANCE_ID" \
@@ -237,6 +449,13 @@ if ((${#managed_actions[@]})) || ((${#inline_actions[@]})); then
   fi
 else
   fail "role appears to lack Secrets Manager actions in managed/inline policies ($ROLE_NAME)"
+fi
+
+if [[ "$RUN_REMOTE_CHECKS" == "true" ]]; then
+  if ! is_ec2_instance; then
+    echo "SKIP: remote checks (must run on EC2; set RUN_REMOTE_CHECKS=true on the instance)"
+    RUN_REMOTE_CHECKS="false"
+  fi
 fi
 
 if [[ "$RUN_REMOTE_CHECKS" == "true" ]]; then
@@ -417,14 +636,14 @@ if [[ "$RUN_INFO_CHECKS" == "true" ]]; then
 
   # CloudWatch Logs
   echo "INFO: CloudWatch log group (ASM rotation lambda)"
-  MSYS_NO_PATHCONV=1 aws logs describe-log-groups \
+  MSYS2_ARG_CONV_EXCL='*' aws logs describe-log-groups \
     --region "$REGION" \
     --log-group-name-prefix "/aws/lambda/SecretsManagertaaops-lab1-asm-rotation" \
     --query 'logGroups[].logGroupName' \
     --output text
 
   echo "INFO: CloudWatch log group exists (ASM rotation lambda)"
-  aws logs describe-log-groups \
+  MSYS2_ARG_CONV_EXCL='*' aws logs describe-log-groups \
     --region "$REGION" \
     --log-group-name-prefix /aws/lambda/SecretsManagertaaops-lab1-asm-rotation
 
@@ -455,4 +674,28 @@ if [[ "$RUN_INFO_CHECKS" == "true" ]]; then
   set -e
 else
   echo "SKIP: info checks (set RUN_INFO_CHECKS=true to run additional AWS CLI queries)"
+fi
+
+if [[ "$RUN_POST_APPLY_CHECKS" == "true" ]]; then
+  echo "POST-APPLY: ALB target health"
+  if [[ -n "$TARGET_GROUP_ARN" ]]; then
+    aws elbv2 describe-target-health \
+      --target-group-arn "$TARGET_GROUP_ARN" \
+      --region "$REGION" \
+      --query "TargetHealthDescriptions[].TargetHealth.State" \
+      --output text
+  else
+    echo "SKIP: TARGET_GROUP_ARN not set"
+  fi
+
+  echo "POST-APPLY: ALB DNS checks"
+  if [[ -n "$ALB_DNS" ]]; then
+    curl -s -o /dev/null -w "GET / => %{http_code}\n" "http://$ALB_DNS/"
+    curl -s -o /dev/null -w "GET /init => %{http_code}\n" "http://$ALB_DNS/init"
+    curl -s -o /dev/null -w "GET /list => %{http_code}\n" "http://$ALB_DNS/list"
+  else
+    echo "SKIP: ALB_DNS not set"
+  fi
+else
+  echo "SKIP: post-apply checks (set RUN_POST_APPLY_CHECKS=true to run)"
 fi

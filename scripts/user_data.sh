@@ -7,21 +7,29 @@ exec > >(tee /var/log/user-data.log | logger -t user-data -s 2>/dev/console) 2>&
 echo "=== user-data start ==="
 date
 
-dnf update -y
+retry_dnf() {
+  local cmd="$1"
+  local tries=5
+  local delay=10
+  local i
+  for i in $(seq 1 "$tries"); do
+    if eval "$cmd"; then
+      return 0
+    fi
+    echo "dnf failed (attempt $i/$tries). Retrying in ${delay}s..."
+    sleep "$delay"
+  done
+  return 1
+}
+
+retry_dnf "dnf -y update"
 
 # Core runtime + debug tooling (single install)
-dnf install -y \
+retry_dnf "dnf -y install \
   python3 python3-pip \
   mariadb105 nmap-ncat \
   bind-utils jq curl-minimal wget \
-  iproute net-tools traceroute tcpdump telnet
-
-# CloudWatch Agent (optional). Don't fail the whole boot if repo/package isn't available.
-if dnf install -y amazon-cloudwatch-agent; then
-  echo "Installed amazon-cloudwatch-agent"
-else
-  echo "WARN: amazon-cloudwatch-agent install failed (continuing)"
-fi
+  iproute net-tools traceroute tcpdump telnet"
 
 python3 -m pip install --upgrade pip || true
 python3 -m pip install flask pymysql boto3
@@ -50,7 +58,7 @@ import pymysql
 from flask import Flask, request
 
 REGION = os.environ.get("AWS_REGION", "us-west-2")
-SECRET_ID = os.environ.get("SECRET_ID", "taaops/lab/mysql")
+SECRET_ID = os.environ.get("SECRET_ID", "taaops/rds/mysql")
 PARAM_DB_NAME = os.environ.get("PARAM_DB_NAME", "/lab/db/name")
 
 secrets = boto3.client("secretsmanager", region_name=REGION)
@@ -148,7 +156,7 @@ After=network.target
 [Service]
 WorkingDirectory=/opt/rdsapp
 Environment=AWS_REGION=us-west-2
-Environment=SECRET_ID=taaops/lab/mysql
+Environment=SECRET_ID=taaops/rds/mysql
 Environment=PARAM_DB_NAME=/lab/db/name
 ExecStart=/usr/bin/python3 /opt/rdsapp/app.py
 Restart=always
@@ -163,30 +171,5 @@ SERVICE
 systemctl daemon-reload
 systemctl enable rdsapp
 systemctl restart rdsapp
-
-echo "=== Configure CloudWatch Agent log shipping for rdsapp ==="
-cat >/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json <<'CWA'
-{
-  "logs": {
-    "logs_collected": {
-      "files": {
-        "collect_list": [
-          {
-            "file_path": "/var/log/rdsapp.log",
-            "log_group_name": "/aws/ec2/rdsapp",
-            "log_stream_name": "{instance_id}",
-            "timezone": "UTC"
-          }
-        ]
-      }
-    }
-  }
-}
-CWA
-
-/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl \
-  -a fetch-config -m ec2 \
-  -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json \
-  -s
 
 echo "=== user-data complete ==="
